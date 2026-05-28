@@ -234,6 +234,10 @@ All components are installed under `~/.prempti/`:
     └── seen.yaml           # Catch-all seen rule (loaded last)
 ```
 
+Global/MDM rules are loaded from platform system paths outside the prefix
+(`/etc/prempti/rules/global`, `/Library/Application Support/Prempti/rules/global`,
+or `%ProgramData%\Prempti\rules\global`) after user rules and before `seen.yaml`.
+
 ### Falco configuration isolation
 
 Falco runs with a fully isolated configuration — no default files from `/etc/falco/`:

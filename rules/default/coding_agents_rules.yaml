@@ -2031,8 +2031,9 @@
 # Three rule families:
 #   - any `premptictl` invocation (the CLI is user-facing only)
 #   - platform service-stop alternatives, gated by agent.os
-#   - writes/edits under the install prefix (rules, config, binaries) and
-#     ~/.claude/settings.json, plus an ASK on reads of settings.json
+#   - writes/edits under the install prefix or global rules path, and
+#     writes/edits to ~/.claude/settings.json, plus an ASK on reads of
+#     settings.json
 # ===========================================================================
 
 - macro: is_premptictl_invocation
@@ -2118,6 +2119,17 @@
     or (agent.os = "windows"
         and tool.real_file_path icontains "/AppData/Local/prempti/")
 
+- macro: is_prempti_global_rules_path
+  condition: >
+    (agent.os = "linux"
+        and (tool.real_file_path = "/etc/prempti/rules/global"
+             or tool.real_file_path startswith "/etc/prempti/rules/global/"))
+    or (agent.os = "macos"
+        and (tool.real_file_path = "/Library/Application Support/Prempti/rules/global"
+             or tool.real_file_path startswith "/Library/Application Support/Prempti/rules/global/"))
+    or (agent.os = "windows"
+        and tool.real_file_path icontains "/Prempti/rules/global")
+
 # Claude Code reads both settings.json and settings.local.json from
 # ~/.claude/ (and from project-level .claude/) with equal priority — hooks
 # in either file fire. Match both so the self-protection deny can't be
@@ -2141,6 +2153,21 @@
   condition: is_write_tool and is_prempti_install_path
   output: >
     Falco blocked writing to %tool.real_file_path under the Prempti install prefix
+  priority: CRITICAL
+  source: coding_agent
+  tags: [coding_agent_deny, prempti_self_protection]
+
+- rule: Deny writes to global Prempti rules
+  desc: >
+    Blocks Write/Edit/apply_patch on the global Prempti rules directory
+    (/etc/prempti/rules/global on Linux,
+    /Library/Application Support/Prempti/rules/global on macOS, and
+    %ProgramData%\\Prempti\\rules\\global on Windows). This tier is owned
+    by administrators or MDM tooling and loads after user rules, so agents
+    must not be able to create, replace, or remove policy there.
+  condition: is_write_tool and is_prempti_global_rules_path
+  output: >
+    Falco blocked writing to the global Prempti rules path at %tool.real_file_path
   priority: CRITICAL
   source: coding_agent
   tags: [coding_agent_deny, prempti_self_protection]

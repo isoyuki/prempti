@@ -182,20 +182,21 @@ The `override` key modifies existing rules, macros, and lists across files — e
 
 ## Where to Put Rules
 
-The Prempti rule layout has three locations:
+The Prempti rule layout has four locations:
 
 - **Default rules**: `rules/default/coding_agents_rules.yaml` — shipped with the project, overwritten on upgrade
 - **User rules**: `rules/user/*.yaml` — preserved across upgrades, this is where custom rules belong
+- **Global rules**: platform system paths (`/etc/prempti/rules/global`, `/Library/Application Support/Prempti/rules/global`, `%ProgramData%\Prempti\rules\global`) — organization-controlled, loaded after user rules
 - **Seen rule**: `rules/seen.yaml` — DO NOT modify, required for verdict resolution
 
 These paths exist in two contexts:
 
-| Context | `rules/default/` | `rules/user/` |
-|---------|------------------|----------------|
-| Project repo | source-controlled defaults | empty (`.gitkeep`); contributors add new rules here |
-| Installed system | `~/.prempti/rules/default/` (Linux/macOS) or `%LOCALAPPDATA%\prempti\rules\default\` (Windows) | corresponding `rules/user/` under the same prefix |
+| Context | `rules/default/` | `rules/user/` | Global rules |
+|---------|------------------|---------------|--------------|
+| Project repo | source-controlled defaults | empty (`.gitkeep`); contributors add new rules here | not present |
+| Installed system | `~/.prempti/rules/default/` (Linux/macOS) or `%LOCALAPPDATA%\prempti\rules\default\` (Windows) | corresponding `rules/user/` under the same prefix | platform system path above |
 
-**Important constraint on the installed system**: Prempti's self-protection rules block Write/Edit on any path under the install prefix while the service is running, and deny **every** `premptictl` invocation. The agent cannot directly install or apply a rule on a running Prempti — the user must perform the manual install workflow described in [Applying Rules to a Running Prempti](#applying-rules-to-a-running-prempti).
+**Important constraint on the installed system**: Prempti's self-protection rules block Write/Edit on any path under the install prefix or global rules path while the service is running, and deny **every** `premptictl` invocation. The agent cannot directly install or apply a rule on a running Prempti — the user must perform the manual install workflow described in [Applying Rules to a Running Prempti](#applying-rules-to-a-running-prempti).
 
 In the project repo, drafting into `rules/user/` is fine because those paths aren't under the install prefix.
 
@@ -207,7 +208,7 @@ Before writing a new rule, read `rules/default/coding_agents_rules.yaml` to chec
 4. **Threats** — credential access, destructive shell commands, pipe-to-shell, encoded payloads, curl/wget exfiltration, IMDS access, credential archives, SSH covert tunnels, cron persistence, history wipe, package publish, shell startup files, agent instruction files outside cwd, cross-agent auth file reads, MCP installs from untrusted hosts, MCP execution from temp dirs, credential glob patterns
 5. **MCP and skill content** — MCP config poisoning (`.mcp.json`), slash-command and skill file injection (`.claude/commands/`, `.claude/skills/`), Claude Code subagent and plugin storage (`.claude/agents/`, `.claude/plugins/`), settings backups (`.claude/backups/`)
 6. **Persistence vectors** — settings hooks, settings-level mcpServers, git hooks, package registry redirects, `.env` API base-URL overrides, AI API keys in env files
-7. **Self-protection** — block agent attempts to disable Prempti: every `premptictl` invocation, platform service-stop alternatives (systemctl / launchctl / taskkill / pkill), writes under the install prefix, and writes to Claude Code config files (`~/.claude/settings.json`, `policy-limits.json`)
+7. **Self-protection** — block agent attempts to disable Prempti: every `premptictl` invocation, platform service-stop alternatives (systemctl / launchctl / taskkill / pkill), writes under the install prefix or global rules path, and writes to Claude Code config files (`~/.claude/settings.json`, `policy-limits.json`)
 
 The file also exposes reusable lists (`sensitive_paths`, `sensitive_file_names`, `shell_startup_files`, `agent_instruction_files`, `env_file_names`, `registry_config_files`) and macros (`is_sensitive_path`, `is_outside_cwd`, `is_claude_data_path`, `is_write_tool`, `contains_ioc_domain`, `cmd_contains_ioc_domain`) that user rules can extend via `override: append`.
 
@@ -218,6 +219,7 @@ If the user's request overlaps with an existing rule, prefer extending it via `o
 The agent **cannot install or apply a rule on a running Prempti** by itself. Two self-protection rules make this a user-driven operation:
 
 - `Deny writes under Prempti install prefix` blocks Write/Edit on any path under `~/.prempti/` (or `%LOCALAPPDATA%\prempti\` on Windows), including `rules/user/`.
+- `Deny writes to global Prempti rules` blocks Write/Edit/apply_patch on the organization-controlled global rules directory.
 - `Deny premptictl invocation` blocks every agent-invoked `premptictl` command — even read-only ones like `status`, `health`, `logs`.
 
 This is by design: the agent is the threat model the rules defend against, so it cannot be trusted to author and load its own policy.
@@ -349,6 +351,7 @@ Flag to the user that the rule was not machine-validated.
 | `tags: [deny]` | Wrong tag name — broker won't recognize it | Use `coding_agent_deny` or `coding_agent_ask` |
 | Editing `rules/default/` or `seen.yaml` | Overwritten on upgrade / breaks verdict resolution | Write to `rules/user/`; use `override:` to modify defaults |
 | Writing directly into `~/.prempti/rules/user/` while Prempti is running | Self-protection blocks all Write/Edit under the install prefix | Draft to cwd or a scratch path, validate, then hand the user the manual install steps (see "Applying Rules to a Running Prempti") |
+| Writing directly into global rules paths | Global rules are administrator/MDM-owned and self-protected | Have the administrator deploy YAML, run `premptictl rules validate`, then `premptictl restart` in the target user context |
 | Asking the agent to run `premptictl ...` | Self-protection denies every `premptictl` invocation | The user runs `premptictl` commands; the agent presents the steps and waits for confirmation |
 | Using `tool.input_command` without `tool.name = "Bash"` | `tool.input_command` is empty for non-Bash tools — condition silently never matches | Always guard with `tool.name = "Bash" and ...` |
 | Creating a rule that overlaps with defaults | User gets unexpected double verdicts or confusion | Read `rules/default/` first; extend with `override:` or explain the interaction |

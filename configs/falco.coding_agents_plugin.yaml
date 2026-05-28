@@ -26,11 +26,14 @@ plugins:
 load_plugins:
   - coding_agent
 
-# Rules: default ruleset first, then user overrides, seen rule last.
+# Rules: default ruleset first, then user rules, then global/MDM rules,
+# with the seen rule last.
 # Non-existent paths are silently skipped by Falco.
 rules_files:
   - ${HOME}/.prempti/rules/default/coding_agents_rules.yaml
   - ${HOME}/.prempti/rules/user
+  - /etc/prempti/rules/global
+  - "/Library/Application Support/Prempti/rules/global"
   - ${HOME}/.prempti/rules/seen.yaml
 
 # Minimum rule priority. Must be "debug" so that the catch-all seen rule

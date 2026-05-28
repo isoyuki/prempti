@@ -12,6 +12,11 @@ rules/
 │   └── .gitkeep
 ├── seen.yaml                       # Catch-all rule (required, always loaded last)
 └── README.md
+
+External global rules:
+├── Linux:   /etc/prempti/rules/global
+├── macOS:   /Library/Application Support/Prempti/rules/global
+└── Windows: %ProgramData%\Prempti\rules\global
 ```
 
 ### `default/coding_agents_rules.yaml`
@@ -28,11 +33,43 @@ Place your custom rules here. Files in this directory are **preserved across upg
 - Override default rules using Falco's `override` mechanism (append/replace conditions, change priorities)
 - Add project-specific allow/deny lists
 
+### Global Rules
+
+Global rules are organization-controlled rules loaded from platform system locations:
+
+- Linux: `/etc/prempti/rules/global`
+- macOS: `/Library/Application Support/Prempti/rules/global`
+- Windows: `%ProgramData%\Prempti\rules\global`
+
+These directories are owned by administrators or MDM tooling. Prempti installers and uninstallers do not create, modify, or delete them.
+
+MDM deployment flow: deploy YAML into the global directory, run `premptictl rules validate`, then run `premptictl restart` in the target user's context.
+
 ### `seen.yaml`
 
 A mandatory catch-all rule that fires for every coding agent event. It signals to the plugin broker that rule evaluation is complete for a given tool call. **Do not remove or modify this file** — the verdict resolution mechanism depends on it.
 
 This file must always be loaded **after** all other rule files. The loading order is configured in `falco.coding_agents_plugin.yaml`.
+
+## Load Order and Precedence
+
+Prempti loads rules in this order:
+
+1. Default rules: `~/.prempti/rules/default/coding_agents_rules.yaml`
+2. User rules: `~/.prempti/rules/user/`
+3. Global rules: the platform global rules directory above
+4. `seen.yaml`: `~/.prempti/rules/seen.yaml`
+
+Directory entries load Falco rule files with `.yaml` or `.yml` extensions; other files in those directories are ignored by Falco. Use `premptictl rules paths` to print the effective installed order.
+
+Later rule files have higher authoring precedence for Falco overrides and redefinitions. Global rules therefore load after user rules so a user rule cannot disable or replace an organization rule. `seen.yaml` is loaded last only for verdict completion and must not be used for policy overrides.
+
+Rule changes take effect only after a service restart because `watch_config_files` is disabled consistently across platforms. Validate first:
+
+```bash
+premptictl rules validate
+premptictl restart
+```
 
 ## Rule Tags
 

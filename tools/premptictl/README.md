@@ -35,11 +35,21 @@ Mode changes rewrite the plugin config YAML and then restart the service (stop +
 ```bash
 premptictl start     # Start the supervisor (which spawns Falco)
 premptictl stop      # Stop the service
-premptictl restart   # Stop and start (use after editing config files)
+premptictl restart   # Validate rules, then stop and start
 premptictl enable    # Enable auto-start on login
 premptictl disable   # Disable auto-start
 premptictl status    # Show service status
 ```
+
+### Rules
+
+```bash
+premptictl rules paths      # Show rule locations and load order
+premptictl rules validate   # Dry-run validate installed config and rules
+```
+
+`restart` runs `rules validate` before stopping a running service. If validation
+fails, the current service keeps running.
 
 ### Supervisor
 

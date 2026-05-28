@@ -263,6 +263,11 @@ cargo test --manifest-path tests/Cargo.toml --test e2e
 └── log\                                   # Falco log files
 ```
 
+Global/MDM rules can be deployed separately to
+`%ProgramData%\Prempti\rules\global`. Prempti does not create or remove this
+directory. Recommended ACLs are Administrators/SYSTEM full control and Users
+read/execute.
+
 ## Known Caveats
 
 - **`VCPKG_ROOT` must be set**: The Falco build script requires `VCPKG_ROOT` pointing to your vcpkg installation. The build fails immediately without it. Set it in your environment or pass it before each build command.

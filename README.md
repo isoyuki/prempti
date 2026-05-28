@@ -151,6 +151,10 @@ premptictl status
 # Check pipeline health (sends a synthetic event through the full stack)
 premptictl health
 
+# Show and validate rule load order
+premptictl rules paths
+premptictl rules validate
+
 # Guardrails mode (default) — verdicts are enforced: deny blocks, ask prompts
 premptictl mode guardrails
 
@@ -211,13 +215,28 @@ See [`rules/default/coding_agents_rules.yaml`](rules/default/coding_agents_rules
 
 The default ruleset is deliberately generic — it catches obviously risky actions that apply to most workflows. To get the most out of **Prempti**, you'll typically want to write your own rules tailored to your specific work: the projects you edit, the remotes you push to, the files you treat as sensitive, the commands you never want your agent to run.
 
+### User Rules
+
 Add your own rules to `~/.prempti/rules/user/`. They are preserved across upgrades. You can write them by hand, or use the [rule-authoring skill](#rule-authoring-skill-for-claude-code) to have Claude Code draft and validate them for you interactively.
 
-New or edited rules take effect on the next service start — restart the service with:
+### Global/MDM Rules
+
+Organizations can deploy higher-precedence rules without writing into the per-user Prempti prefix:
+
+- Linux: `/etc/prempti/rules/global`
+- macOS: `/Library/Application Support/Prempti/rules/global`
+- Windows: `%ProgramData%\Prempti\rules\global`
+
+Prempti loads rules in this order: default rules, user rules, global rules, then `seen.yaml`. Global rules are owned by administrators or MDM tooling and are not created, modified, or removed by the normal installer or uninstaller.
+
+MDM deployment flow: deploy YAML into the global directory, run `premptictl rules validate`, then run `premptictl restart` in the target user's context.
+
+New or edited rules take effect on the next service restart. Validate before restarting:
 
 ```bash
-premptictl stop
-premptictl start
+premptictl rules paths
+premptictl rules validate
+premptictl restart
 ```
 
 Example — block piping content to shell interpreters:

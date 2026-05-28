@@ -116,6 +116,11 @@ xattr -dr com.apple.quarantine ~/.prempti
     └── seen.yaml           # Catch-all rule (required)
 ```
 
+Global/MDM rules can be deployed separately to
+`/Library/Application Support/Prempti/rules/global`. Prempti does not create
+or remove this directory. Recommended ownership and permissions are root-owned
+directory `0755` and rule files `0644`.
+
 The launchd plist is installed to `~/Library/LaunchAgents/dev.falcosecurity.prempti.plist`.
 
 ## Service Management

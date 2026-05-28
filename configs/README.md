@@ -22,7 +22,7 @@ Plugin-specific configuration fragment. Merged into `falco.yaml` via `config_fil
 Contains:
 - Plugin definition (`coding_agent`) with `init_config` (mode, socket path, HTTP port, verdict tags)
 - `load_plugins` list
-- `rules_files` (default rules → user rules → seen rule)
+- `rules_files` (default rules → user rules → global/MDM rules → seen rule)
 - `http_output` configuration
 
 #### `mode: passthrough` (Experimental)
@@ -42,7 +42,7 @@ at register and skips the wait entirely.
 
 ## Path Expansion
 
-All paths use `${HOME}` expansion (Falco native, `${VAR}` syntax). No hardcoded paths.
+Per-user paths use `${HOME}` expansion (Falco native, `${VAR}` syntax). Global rule paths are fixed platform system locations.
 
 ## Running Falco
 

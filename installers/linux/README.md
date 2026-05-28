@@ -69,6 +69,10 @@ If `dialog` is available, the installer provides an interactive confirmation pro
     └── seen.yaml           # Catch-all rule (required)
 ```
 
+Global/MDM rules can be deployed separately to `/etc/prempti/rules/global`.
+Prempti does not create or remove this directory. Recommended ownership and
+permissions are root-owned directory `0755` and rule files `0644`.
+
 ## Files
 
 | File | Purpose |

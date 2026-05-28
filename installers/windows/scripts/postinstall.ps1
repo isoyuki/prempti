@@ -24,6 +24,7 @@ $BinDir = Join-Path $Prefix 'bin'
 $ConfigDir = Join-Path $Prefix 'config'
 $ShareDir = Join-Path $Prefix 'share'
 $RulesDir = Join-Path $Prefix 'rules'
+$GlobalRulesDir = Join-Path $env:ProgramData 'Prempti\rules\global'
 $RunDir = Join-Path $Prefix 'run'
 $LogDir = Join-Path $Prefix 'log'
 
@@ -118,6 +119,7 @@ load_plugins:
 rules_files:
   - $($RulesDir -replace '\\', '/')/default/coding_agents_rules.yaml
   - $($RulesDir -replace '\\', '/')/user/
+  - $($GlobalRulesDir -replace '\\', '/')
   - $($RulesDir -replace '\\', '/')/seen.yaml
 
 append_output:

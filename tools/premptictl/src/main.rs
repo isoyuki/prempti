@@ -1,7 +1,9 @@
 use std::env;
 use std::fs;
+use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::{self, Command};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 mod daemon;
 mod hook;
@@ -53,8 +55,50 @@ fn default_prefix() -> PathBuf {
     }
 }
 
-fn plugin_config_path(prefix: &PathBuf) -> PathBuf {
+fn plugin_config_path(prefix: &Path) -> PathBuf {
     prefix.join("config/falco.coding_agents_plugin.yaml")
+}
+
+const GLOBAL_RULES_LINUX: &str = "/etc/prempti/rules/global";
+const GLOBAL_RULES_MACOS: &str = "/Library/Application Support/Prempti/rules/global";
+#[cfg(windows)]
+const GLOBAL_RULES_WINDOWS_RELATIVE: &str = r"Prempti\rules\global";
+
+#[cfg(windows)]
+fn program_data_dir() -> PathBuf {
+    env::var_os("ProgramData")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(r"C:\ProgramData"))
+}
+
+fn platform_global_rules_dirs() -> Vec<PathBuf> {
+    #[cfg(target_os = "linux")]
+    {
+        vec![PathBuf::from(GLOBAL_RULES_LINUX)]
+    }
+    #[cfg(target_os = "macos")]
+    {
+        vec![PathBuf::from(GLOBAL_RULES_MACOS)]
+    }
+    #[cfg(windows)]
+    {
+        vec![program_data_dir().join(GLOBAL_RULES_WINDOWS_RELATIVE)]
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+    {
+        Vec::new()
+    }
+}
+
+fn falco_binary_path(prefix: &Path) -> PathBuf {
+    #[cfg(windows)]
+    {
+        prefix.join("bin").join("falco.exe")
+    }
+    #[cfg(unix)]
+    {
+        prefix.join("bin").join("falco")
+    }
 }
 
 fn print_restart_warning() {
@@ -135,6 +179,388 @@ fn print_plugin_config_summary(prefix: &Path) {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Rules inspection and validation
+// ---------------------------------------------------------------------------
+
+fn strip_yaml_comment(line: &str) -> &str {
+    line.split_once('#').map(|(head, _)| head).unwrap_or(line)
+}
+
+fn unquote_yaml_scalar(value: &str) -> String {
+    let value = value.trim();
+    if value.len() >= 2 {
+        let bytes = value.as_bytes();
+        if (bytes[0] == b'"' && bytes[value.len() - 1] == b'"')
+            || (bytes[0] == b'\'' && bytes[value.len() - 1] == b'\'')
+        {
+            return value[1..value.len() - 1].to_string();
+        }
+    }
+    value.to_string()
+}
+
+fn parse_rules_files_from_plugin_config(data: &str) -> Vec<String> {
+    let mut in_rules_files = false;
+    let mut rules = Vec::new();
+
+    for raw in data.lines() {
+        let trimmed = strip_yaml_comment(raw).trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+
+        if !in_rules_files {
+            if trimmed == "rules_files:" {
+                in_rules_files = true;
+            }
+            continue;
+        }
+
+        if let Some(rest) = trimmed.strip_prefix("- ") {
+            rules.push(unquote_yaml_scalar(rest));
+            continue;
+        }
+
+        // The installed plugin config keeps `rules_files` as a top-level
+        // simple list. Any other non-empty YAML token means the list ended.
+        break;
+    }
+
+    rules
+}
+
+fn expand_config_path(path: &str) -> String {
+    path.replace("${HOME}", &home_dir())
+}
+
+fn configured_rule_paths(prefix: &Path) -> Result<Vec<String>, String> {
+    let path = plugin_config_path(prefix);
+    let data =
+        fs::read_to_string(&path).map_err(|e| format!("error reading {}: {e}", path.display()))?;
+    let rules: Vec<String> = parse_rules_files_from_plugin_config(&data)
+        .into_iter()
+        .map(|p| expand_config_path(&p))
+        .collect();
+    if rules.is_empty() {
+        return Err(format!("rules_files not found in {}", path.display()));
+    }
+    Ok(rules)
+}
+
+fn is_global_rule_path_string(path: &str) -> bool {
+    let normalized = path.replace('\\', "/");
+    normalized == GLOBAL_RULES_LINUX
+        || normalized == GLOBAL_RULES_MACOS
+        || normalized.ends_with("/Prempti/rules/global")
+}
+
+fn rule_location_label(path: &str) -> &'static str {
+    let normalized = path.replace('\\', "/").trim_end_matches('/').to_string();
+    if normalized.ends_with("/rules/default/coding_agents_rules.yaml") {
+        "default"
+    } else if normalized.ends_with("/rules/user") {
+        "user"
+    } else if is_global_rule_path_string(&normalized) {
+        "global/MDM"
+    } else if normalized.ends_with("/rules/seen.yaml") {
+        "seen"
+    } else {
+        "configured"
+    }
+}
+
+fn format_rules_paths_output(paths: &[String]) -> String {
+    let mut out = String::from("Rules load order:\n");
+    for (idx, path) in paths.iter().enumerate() {
+        out.push_str(&format!(
+            "  {}. {}: {}\n",
+            idx + 1,
+            rule_location_label(path),
+            path
+        ));
+    }
+    out
+}
+
+fn rules_paths(prefix: &Path) {
+    match configured_rule_paths(prefix) {
+        Ok(paths) => print!("{}", format_rules_paths_output(&paths)),
+        Err(e) => {
+            eprintln!("{e}");
+            process::exit(1);
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum GlobalRulesStatus {
+    Missing,
+    Present,
+    ValidationError,
+}
+
+fn global_rules_status(prefix: &Path) -> GlobalRulesStatus {
+    let dirs = platform_global_rules_dirs();
+    if !dirs.iter().any(|d| d.is_dir()) {
+        return GlobalRulesStatus::Missing;
+    }
+    match validate_installed_rules(prefix) {
+        Ok(()) => GlobalRulesStatus::Present,
+        Err(_) => GlobalRulesStatus::ValidationError,
+    }
+}
+
+fn print_global_rules_summary(prefix: &Path) {
+    match global_rules_status(prefix) {
+        GlobalRulesStatus::Missing => println!("Global rules: missing"),
+        GlobalRulesStatus::Present => println!("Global rules: present"),
+        GlobalRulesStatus::ValidationError => {
+            println!("Global rules: validation error (run `premptictl rules validate`)")
+        }
+    }
+}
+
+fn path_for_yaml(path: &Path) -> String {
+    path.to_string_lossy().replace('\\', "/")
+}
+
+fn yaml_double_quote(value: &str) -> String {
+    format!("\"{}\"", value.replace('\\', "\\\\").replace('"', "\\\""))
+}
+
+fn rewrite_yaml_scalar_line(line: &str, key: &str, value: &str) -> Option<String> {
+    let trimmed = line.trim_start();
+    if !trimmed.starts_with(key) {
+        return None;
+    }
+    let indent_len = line.len() - trimmed.len();
+    Some(format!("{}{} {}", &line[..indent_len], key, value))
+}
+
+fn replace_config_files_plugin_entry(line: &str, plugin_config: &Path) -> Option<String> {
+    let trimmed = line.trim_start();
+    if !trimmed.starts_with("- ") || !trimmed.contains("falco.coding_agents_plugin.yaml") {
+        return None;
+    }
+    let indent_len = line.len() - trimmed.len();
+    Some(format!(
+        "{}- {}",
+        &line[..indent_len],
+        yaml_double_quote(&path_for_yaml(plugin_config))
+    ))
+}
+
+fn rewrite_plugin_config_for_validation(
+    data: &str,
+    socket_path: &Path,
+    http_port: u16,
+) -> Result<String, String> {
+    let mut out = String::with_capacity(data.len());
+    let mut saw_socket_path = false;
+    let mut saw_http_port = false;
+    let line_count = data.lines().count();
+    let socket_value = yaml_double_quote(&path_for_yaml(socket_path));
+    let http_url = format!("http://127.0.0.1:{http_port}");
+
+    for (idx, line) in data.lines().enumerate() {
+        let rewritten =
+            if let Some(new_line) = rewrite_yaml_scalar_line(line, "socket_path:", &socket_value) {
+                saw_socket_path = true;
+                new_line
+            } else if let Some(new_line) =
+                rewrite_yaml_scalar_line(line, "http_port:", &http_port.to_string())
+            {
+                saw_http_port = true;
+                new_line
+            } else if let Some(new_line) = rewrite_yaml_scalar_line(line, "url:", &http_url) {
+                new_line
+            } else {
+                line.to_string()
+            };
+        out.push_str(&rewritten);
+        if idx + 1 < line_count {
+            out.push('\n');
+        }
+    }
+    if !out.ends_with('\n') {
+        out.push('\n');
+    }
+    if !saw_socket_path {
+        return Err("plugin config missing socket_path".to_string());
+    }
+    if !saw_http_port {
+        return Err("plugin config missing http_port".to_string());
+    }
+    Ok(out)
+}
+
+fn rewrite_falco_config_for_validation(
+    data: &str,
+    plugin_config: &Path,
+    http_port: u16,
+) -> Result<String, String> {
+    let mut out = String::with_capacity(data.len());
+    let mut saw_plugin_config = false;
+    let line_count = data.lines().count();
+    let http_url = format!("http://127.0.0.1:{http_port}");
+
+    for (idx, line) in data.lines().enumerate() {
+        let rewritten =
+            if let Some(new_line) = replace_config_files_plugin_entry(line, plugin_config) {
+                saw_plugin_config = true;
+                new_line
+            } else if let Some(new_line) = rewrite_yaml_scalar_line(line, "url:", &http_url) {
+                new_line
+            } else {
+                line.to_string()
+            };
+        out.push_str(&rewritten);
+        if idx + 1 < line_count {
+            out.push('\n');
+        }
+    }
+    if !out.ends_with('\n') {
+        out.push('\n');
+    }
+    if !saw_plugin_config {
+        return Err(
+            "falco config missing falco.coding_agents_plugin.yaml config_files entry".into(),
+        );
+    }
+    Ok(out)
+}
+
+fn unused_localhost_port() -> Result<u16, String> {
+    TcpListener::bind(("127.0.0.1", 0))
+        .and_then(|listener| listener.local_addr())
+        .map(|addr| addr.port())
+        .map_err(|e| format!("failed to reserve validation HTTP port: {e}"))
+}
+
+struct ValidationConfig {
+    temp_dir: PathBuf,
+    falco_config: PathBuf,
+}
+
+impl Drop for ValidationConfig {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.temp_dir);
+    }
+}
+
+fn unique_validation_temp_dir() -> PathBuf {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or_default();
+    env::temp_dir().join(format!("prempti-rules-validate-{}-{nanos}", process::id()))
+}
+
+fn create_validation_config(prefix: &Path) -> Result<ValidationConfig, String> {
+    let falco_config_path = prefix.join("config").join("falco.yaml");
+    let plugin_config_path = plugin_config_path(prefix);
+    let falco_data = fs::read_to_string(&falco_config_path)
+        .map_err(|e| format!("error reading {}: {e}", falco_config_path.display()))?;
+    let plugin_data = fs::read_to_string(&plugin_config_path)
+        .map_err(|e| format!("error reading {}: {e}", plugin_config_path.display()))?;
+
+    let temp_dir = unique_validation_temp_dir();
+    fs::create_dir_all(&temp_dir)
+        .map_err(|e| format!("failed to create {}: {e}", temp_dir.display()))?;
+    let temp_falco_config = temp_dir.join("falco.yaml");
+    let temp_plugin_config = temp_dir.join("falco.coding_agents_plugin.yaml");
+    let temp_socket_path = temp_dir.join("broker.sock");
+    let http_port = unused_localhost_port()?;
+
+    let plugin_out =
+        rewrite_plugin_config_for_validation(&plugin_data, &temp_socket_path, http_port)?;
+    let falco_out =
+        rewrite_falco_config_for_validation(&falco_data, &temp_plugin_config, http_port)?;
+
+    fs::write(&temp_plugin_config, plugin_out)
+        .map_err(|e| format!("failed to write {}: {e}", temp_plugin_config.display()))?;
+    fs::write(&temp_falco_config, falco_out)
+        .map_err(|e| format!("failed to write {}: {e}", temp_falco_config.display()))?;
+
+    Ok(ValidationConfig {
+        temp_dir,
+        falco_config: temp_falco_config,
+    })
+}
+
+fn build_falco_validation_args(config_path: &Path) -> Vec<String> {
+    vec![
+        "--dry-run".to_string(),
+        "-c".to_string(),
+        config_path.to_string_lossy().to_string(),
+        "--disable-source".to_string(),
+        "syscall".to_string(),
+    ]
+}
+
+fn validation_failure_message(
+    status: std::process::ExitStatus,
+    stdout: &[u8],
+    stderr: &[u8],
+) -> String {
+    let mut msg = format!("Falco validation failed ({status})");
+    let stderr = String::from_utf8_lossy(stderr).trim().to_string();
+    let stdout = String::from_utf8_lossy(stdout).trim().to_string();
+    if !stderr.is_empty() {
+        msg.push_str("\nstderr:\n");
+        msg.push_str(&stderr);
+    }
+    if !stdout.is_empty() {
+        msg.push_str("\nstdout:\n");
+        msg.push_str(&stdout);
+    }
+    msg
+}
+
+fn validate_installed_rules(prefix: &Path) -> Result<(), String> {
+    let falco = falco_binary_path(prefix);
+    if !falco.exists() {
+        return Err(format!("Falco binary not found at {}", falco.display()));
+    }
+    let validation_config = create_validation_config(prefix)?;
+    let args = build_falco_validation_args(&validation_config.falco_config);
+    let output = Command::new(&falco)
+        .args(&args)
+        .output()
+        .map_err(|e| format!("failed to run {}: {e}", falco.display()))?;
+    if output.status.success() {
+        Ok(())
+    } else {
+        Err(validation_failure_message(
+            output.status,
+            &output.stdout,
+            &output.stderr,
+        ))
+    }
+}
+
+fn rules_validate(prefix: &Path) {
+    match validate_installed_rules(prefix) {
+        Ok(()) => println!("OK: installed Falco config and rules validated"),
+        Err(e) => {
+            eprintln!("{e}");
+            process::exit(1);
+        }
+    }
+}
+
+fn validate_before_restart(prefix: &Path) {
+    if !is_service_running() {
+        return;
+    }
+    if let Err(e) = validate_installed_rules(prefix) {
+        eprintln!("Refusing to restart because rule validation failed.");
+        eprintln!("{e}");
+        process::exit(1);
+    }
+}
+
 /// Rewrite the `mode:` line in a plugin-config YAML, preserving indentation
 /// and comments. Returns `None` if no `mode:` line is found.
 fn rewrite_mode_in_yaml(data: &str, mode: &str) -> Option<String> {
@@ -211,6 +637,7 @@ fn mode_set(prefix: &PathBuf, mode: &str) {
 /// Stop the service, re-register the hook to keep the gap fail-closed, then
 /// start the service again. Shared by `ctl restart` and `ctl mode`.
 fn service_restart_inner(prefix: &PathBuf, restore_hook: bool) {
+    validate_before_restart(prefix);
     service_stop(false);
 
     // The supervisor removes the hook on stop; without re-adding it here,
@@ -336,7 +763,9 @@ fn service_status() {
     let _ = Command::new("systemctl")
         .args(["--user", "status", SERVICE_NAME, "--no-pager"])
         .status();
-    print_plugin_config_summary(&default_prefix());
+    let prefix = default_prefix();
+    print_plugin_config_summary(&prefix);
+    print_global_rules_summary(&prefix);
 }
 
 #[cfg(target_os = "macos")]
@@ -475,7 +904,9 @@ fn service_status() {
     } else {
         println!("Service not running.");
     }
-    print_plugin_config_summary(&default_prefix());
+    let prefix = default_prefix();
+    print_plugin_config_summary(&prefix);
+    print_global_rules_summary(&prefix);
 }
 
 // ---------------------------------------------------------------------------
@@ -875,6 +1306,7 @@ fn service_status() {
         }
     }
     print_plugin_config_summary(&prefix);
+    print_global_rules_summary(&prefix);
 }
 
 // ---------------------------------------------------------------------------
@@ -1725,6 +2157,167 @@ mod plugin_config_summary_tests {
     }
 }
 
+#[cfg(test)]
+mod rules_tests {
+    use super::*;
+
+    #[test]
+    fn platform_global_rules_path_matches_current_os() {
+        let paths = platform_global_rules_dirs();
+        #[cfg(target_os = "linux")]
+        assert_eq!(paths, vec![PathBuf::from("/etc/prempti/rules/global")]);
+        #[cfg(target_os = "macos")]
+        assert_eq!(
+            paths,
+            vec![PathBuf::from(
+                "/Library/Application Support/Prempti/rules/global"
+            )]
+        );
+        #[cfg(windows)]
+        assert_eq!(
+            paths,
+            vec![program_data_dir().join(r"Prempti\rules\global")]
+        );
+    }
+
+    #[test]
+    fn parses_expanded_rules_files_list() {
+        let yaml = r#"
+plugins:
+  - name: coding_agent
+rules_files:
+  - ${HOME}/.prempti/rules/default/coding_agents_rules.yaml
+  - ${HOME}/.prempti/rules/user
+  - /etc/prempti/rules/global
+  - "/Library/Application Support/Prempti/rules/global"
+  - ${HOME}/.prempti/rules/seen.yaml
+append_output:
+  - match:
+      source: coding_agent
+"#;
+        assert_eq!(
+            parse_rules_files_from_plugin_config(yaml),
+            vec![
+                "${HOME}/.prempti/rules/default/coding_agents_rules.yaml",
+                "${HOME}/.prempti/rules/user",
+                "/etc/prempti/rules/global",
+                "/Library/Application Support/Prempti/rules/global",
+                "${HOME}/.prempti/rules/seen.yaml",
+            ]
+        );
+    }
+
+    #[test]
+    fn rules_paths_output_labels_load_order() {
+        let paths = vec![
+            "/home/me/.prempti/rules/default/coding_agents_rules.yaml".to_string(),
+            "/home/me/.prempti/rules/user".to_string(),
+            "/etc/prempti/rules/global".to_string(),
+            "/Library/Application Support/Prempti/rules/global".to_string(),
+            "D:/ManagedData/Prempti/rules/global".to_string(),
+            "/home/me/.prempti/rules/seen.yaml".to_string(),
+        ];
+        let out = format_rules_paths_output(&paths);
+        assert!(
+            out.contains("1. default: /home/me/.prempti/rules/default/coding_agents_rules.yaml")
+        );
+        assert!(out.contains("2. user: /home/me/.prempti/rules/user"));
+        assert!(out.contains("3. global/MDM: /etc/prempti/rules/global"));
+        assert!(out.contains("4. global/MDM: /Library/Application Support/Prempti/rules/global"));
+        assert!(out.contains("5. global/MDM: D:/ManagedData/Prempti/rules/global"));
+        assert!(out.contains("6. seen: /home/me/.prempti/rules/seen.yaml"));
+    }
+
+    #[test]
+    fn mode_rewrite_preserves_expanded_rules_files_list() {
+        let yaml = "plugins:\n  - name: coding_agent\n    init_config:\n      mode: guardrails\nrules_files:\n  - ${HOME}/.prempti/rules/default/coding_agents_rules.yaml\n  - ${HOME}/.prempti/rules/user\n  - /etc/prempti/rules/global\n  - \"/Library/Application Support/Prempti/rules/global\"\n  - ${HOME}/.prempti/rules/seen.yaml\n";
+        let out = rewrite_mode_in_yaml(yaml, "monitor").unwrap();
+        assert_eq!(
+            parse_rules_files_from_plugin_config(&out),
+            vec![
+                "${HOME}/.prempti/rules/default/coding_agents_rules.yaml",
+                "${HOME}/.prempti/rules/user",
+                "/etc/prempti/rules/global",
+                "/Library/Application Support/Prempti/rules/global",
+                "${HOME}/.prempti/rules/seen.yaml",
+            ]
+        );
+    }
+
+    #[test]
+    fn validation_args_use_dry_run_and_disabled_syscall_source() {
+        let args = build_falco_validation_args(Path::new("/tmp/prempti/falco.yaml"));
+        assert_eq!(
+            args,
+            vec![
+                "--dry-run",
+                "-c",
+                "/tmp/prempti/falco.yaml",
+                "--disable-source",
+                "syscall"
+            ]
+        );
+    }
+
+    #[test]
+    fn validation_rewrite_moves_socket_http_and_config_file() {
+        let plugin = "plugins:\n  - name: coding_agent\n    init_config:\n      socket_path: /live/broker.sock\n      http_port: 2802\nhttp_output:\n  enabled: true\n  url: http://127.0.0.1:2802\n";
+        let rewritten_plugin = rewrite_plugin_config_for_validation(
+            plugin,
+            Path::new("/tmp/validate/broker.sock"),
+            39123,
+        )
+        .unwrap();
+        assert!(rewritten_plugin.contains("      socket_path: \"/tmp/validate/broker.sock\"\n"));
+        assert!(rewritten_plugin.contains("      http_port: 39123\n"));
+        assert!(rewritten_plugin.contains("  url: http://127.0.0.1:39123\n"));
+
+        let falco = "config_files:\n  - /live/config/falco.coding_agents_plugin.yaml\nhttp_output:\n  enabled: true\n  url: http://127.0.0.1:2802\n";
+        let rewritten_falco = rewrite_falco_config_for_validation(
+            falco,
+            Path::new("/tmp/validate/plugin.yaml"),
+            39123,
+        )
+        .unwrap();
+        assert!(rewritten_falco.contains("  - \"/tmp/validate/plugin.yaml\"\n"));
+        assert!(rewritten_falco.contains("  url: http://127.0.0.1:39123\n"));
+    }
+
+    #[test]
+    fn create_validation_config_writes_temp_files_without_mutating_live_config() {
+        let root =
+            env::temp_dir().join(format!("prempti-validation-config-test-{}", process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("config")).unwrap();
+        let live_falco = "config_files:\n  - /live/config/falco.coding_agents_plugin.yaml\nhttp_output:\n  enabled: true\n  url: http://127.0.0.1:2802\n";
+        let live_plugin = "plugins:\n  - name: coding_agent\n    init_config:\n      socket_path: /live/broker.sock\n      http_port: 2802\nhttp_output:\n  enabled: true\n  url: http://127.0.0.1:2802\n";
+        fs::write(root.join("config/falco.yaml"), live_falco).unwrap();
+        fs::write(
+            root.join("config/falco.coding_agents_plugin.yaml"),
+            live_plugin,
+        )
+        .unwrap();
+
+        let validation = create_validation_config(&root).unwrap();
+        let temp_dir = validation.temp_dir.clone();
+        let temp_falco = fs::read_to_string(&validation.falco_config).unwrap();
+        let temp_plugin =
+            fs::read_to_string(temp_dir.join("falco.coding_agents_plugin.yaml")).unwrap();
+        assert!(temp_falco.contains(&path_for_yaml(
+            &temp_dir.join("falco.coding_agents_plugin.yaml")
+        )));
+        assert!(temp_plugin.contains(&path_for_yaml(&temp_dir.join("broker.sock"))));
+        assert_eq!(
+            fs::read_to_string(root.join("config/falco.coding_agents_plugin.yaml")).unwrap(),
+            live_plugin
+        );
+
+        drop(validation);
+        assert!(!temp_dir.exists());
+        let _ = fs::remove_dir_all(&root);
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Main
 // ---------------------------------------------------------------------------
@@ -1752,6 +2345,8 @@ fn print_usage() {
     eprintln!("  disable          Disable service auto-start");
     eprintln!("  status           Show service status");
     eprintln!("  health           Check pipeline health (send synthetic event)");
+    eprintln!("  rules paths      Show effective rule locations and load order");
+    eprintln!("  rules validate   Validate installed config and loaded rules");
     eprintln!("  logs [flags]     Print Falco stdout logs (last 100 lines by default)");
     eprintln!("                     -f, --follow    stream new output");
     eprintln!("                     --tail=N        print last N lines (default: 100)");
@@ -1881,6 +2476,8 @@ fn main() {
         ["disable"] => service_disable(),
         ["status"] => service_status(),
         ["health"] => health(&prefix),
+        ["rules", "paths"] => rules_paths(&prefix),
+        ["rules", "validate"] => rules_validate(&prefix),
         ["daemon", rest @ ..] => match parse_daemon_args(rest, prefix.clone()) {
             Ok(opts) => match daemon::run(opts) {
                 Ok(code) => process::exit(code),
